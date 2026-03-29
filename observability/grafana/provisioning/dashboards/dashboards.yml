@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: "paimon-bench"
+    orgId: 1
+    folder: "Paimon Bench"
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

@@ -1,0 +1,114 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3f975e7..5c166d9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -96,7 +96,7 @@ set(CLANG_TIDY_BIN "clang-tidy")
+ set(PAIMON_SOURCE_DIR ${PROJECT_SOURCE_DIR})
+ set(PAIMON_BINARY_DIR ${PROJECT_BINARY_DIR})
+ set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules")
+-set(BUILD_SUPPORT_DIR "${CMAKE_SOURCE_DIR}/build_support")
++set(BUILD_SUPPORT_DIR "${PROJECT_SOURCE_DIR}/build_support")
+ set(PAIMON_CMAKE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}")
+ 
+ include(GNUInstallDirs)
+@@ -118,8 +118,8 @@ endif()
+ 
+ set(LINT_EXCLUSIONS_FILE ${BUILD_SUPPORT_DIR}/lint_exclusions.txt)
+ 
+-set(LINT_SOURCE_DIRS ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src
+-                     ${CMAKE_SOURCE_DIR}/test ${CMAKE_SOURCE_DIR}/examples)
++set(LINT_SOURCE_DIRS ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src
++                     ${PROJECT_SOURCE_DIR}/test ${PROJECT_SOURCE_DIR}/examples)
+ 
+ set(CLANG_TIDY_OPTIONS
+     ${PAIMON_LINT_QUIET}
+@@ -138,7 +138,7 @@ if(PAIMON_LINT_GIT_DIFF_MODE)
+                       COMMAND git diff-index --name-only --diff-filter=d --cached
+                               ${PAIMON_LINT_GIT_TARGET_COMMIT} > ${GIT_DIFF_FILE_PATH}
+                       # convert to absolute path
+-                      COMMAND sed -i \"s|^|${CMAKE_SOURCE_DIR}/|\" ${GIT_DIFF_FILE_PATH}
++                      COMMAND sed -i \"s|^|${PROJECT_SOURCE_DIR}/|\" ${GIT_DIFF_FILE_PATH}
+                       # filter with ${LINT_SOURCE_DIRS} dirs
+                       COMMAND sed -nE -i '\\@${LINT_DIR_REGEX}@p' ${GIT_DIFF_FILE_PATH}
+                       COMMENT "Generate git_diff_files.txt for git-diff lint"
+@@ -194,7 +194,7 @@ string(TOLOWER ${CMAKE_BUILD_TYPE} BUILD_SUBDIR_NAME)
+ 
+ # If build in-source, create the latest symlink. If build out-of-source, which
+ # is preferred, simply output the binaries in the build folder
+-if(${CMAKE_SOURCE_DIR} STREQUAL ${CMAKE_CURRENT_BINARY_DIR})
++if(${PROJECT_SOURCE_DIR} STREQUAL ${CMAKE_CURRENT_BINARY_DIR})
+     set(BUILD_OUTPUT_ROOT_DIRECTORY
+         "${CMAKE_CURRENT_BINARY_DIR}/build/${BUILD_SUBDIR_NAME}/")
+     # Link build/latest to the current build directory, to avoid developers
+@@ -315,15 +315,15 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+ set(CMAKE_C_VISIBILITY_PRESET hidden)
+ 
+ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+-include_directories("${CMAKE_SOURCE_DIR}/third_party/roaring_bitmap")
+-include_directories("${CMAKE_SOURCE_DIR}/third_party/xxhash")
++include_directories("${PROJECT_SOURCE_DIR}/third_party/roaring_bitmap")
++include_directories("${PROJECT_SOURCE_DIR}/third_party/xxhash")
+ 
+ if(PAIMON_ENABLE_LANCE)
+-    include_directories("${CMAKE_SOURCE_DIR}/third_party/lance")
++    include_directories("${PROJECT_SOURCE_DIR}/third_party/lance")
+ endif()
+ 
+ if(PAIMON_ENABLE_LUMINA)
+-    include_directories("${CMAKE_SOURCE_DIR}/third_party/lumina/include")
++    include_directories("${PROJECT_SOURCE_DIR}/third_party/lumina/include")
+ endif()
+ 
+ include_directories(SYSTEM ${ARROW_INCLUDE_DIR})
+@@ -335,9 +335,9 @@ add_compile_definitions("GLOG_USE_GLOG_EXPORT")
+ set(THREADS_PREFER_PTHREAD_FLAG ON)
+ find_package(Threads REQUIRED)
+ set(PAIMON_VERSION_SCRIPT_FLAGS
+-    "-Wl,--version-script=${CMAKE_SOURCE_DIR}/src/paimon/symbols.map")
++    "-Wl,--version-script=${PROJECT_SOURCE_DIR}/src/paimon/symbols.map")
+ 
+-set(ENV{PAIMON_TEST_DATA} "${CMAKE_SOURCE_DIR}/test/test_data")
++set(ENV{PAIMON_TEST_DATA} "${PROJECT_SOURCE_DIR}/test/test_data")
+ 
+ if(PAIMON_BUILD_TESTS)
+     if(NOT PAIMON_ENABLE_ORC)
+@@ -361,7 +361,7 @@ if(PAIMON_BUILD_TESTS)
+     add_dependencies(unittest paimon-tests)
+ 
+     include_directories(SYSTEM ${GTEST_INCLUDE_DIR})
+-    include_directories("${CMAKE_SOURCE_DIR}/test/")
++    include_directories("${PROJECT_SOURCE_DIR}/test/")
+ 
+     set(TEST_STATIC_LINK_LIBS
+         "-Wl,--whole-archive"
+diff --git a/cmake_modules/ThirdpartyToolchain.cmake b/cmake_modules/ThirdpartyToolchain.cmake
+index db9b301..a17c232 100644
+--- a/cmake_modules/ThirdpartyToolchain.cmake
++++ b/cmake_modules/ThirdpartyToolchain.cmake
+@@ -39,7 +39,7 @@ macro(set_urls URLS)
+     set(${URLS} ${ARGN})
+ endmacro()
+ 
+-set(THIRDPARTY_DIR "${CMAKE_SOURCE_DIR}/third_party")
++set(THIRDPARTY_DIR "${PROJECT_SOURCE_DIR}/third_party")
+ # Read toolchain versions from third_party/versions.txt
+ file(STRINGS "${THIRDPARTY_DIR}/versions.txt" TOOLCHAIN_VERSIONS_TXT)
+ foreach(_VERSION_ENTRY ${TOOLCHAIN_VERSIONS_TXT})
+@@ -810,7 +810,7 @@ macro(build_jindosdk_nextarch)
+     set(JINDOSDK_NEXTARCH_HOME "${JINDOSDK_NEXTARCH_PREFIX}")
+     set(JINDOSDK_NEXTARCH_INCLUDE_DIR "${JINDOSDK_NEXTARCH_PREFIX}/include")
+     set(JINDOSDK_NEXTARCH_LIB_DIR "${JINDOSDK_NEXTARCH_PREFIX}/lib")
+-    set(JINDOSDK_NEXTARCH_SOURCE_DIR "${CMAKE_SOURCE_DIR}/third_party/jindosdk-nextarch")
++    set(JINDOSDK_NEXTARCH_SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/jindosdk-nextarch")
+     set(JINDOSDK_NEXTARCH_STATIC_LIB
+         "${JINDOSDK_NEXTARCH_LIB_DIR}/libjindosdk-nextarch.a")
+ 
+@@ -1141,7 +1141,7 @@ macro(build_arrow)
+         -DARROW_WITH_LZ4=ON
+         -DARROW_WITH_ZSTD=ON
+         -DARROW_WITH_BZ2=OFF
+-        -DARROW_WITH_BROTLI=ON
++        -DARROW_WITH_BROTLI=OFF
+         -DZSTD_ROOT=${ARROW_ZSTD_ROOT}
+         -DZLIB_ROOT=${ARROW_ZLIB_ROOT}
+         -DSnappy_ROOT=${ARROW_SNAPPY_ROOT}

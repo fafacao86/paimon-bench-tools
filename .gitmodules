@@ -1,0 +1,3 @@
+[submodule "external/paimon-cpp"]
+	path = external/paimon-cpp
+	url = https://github.com/alibaba/paimon-cpp.git
