@@ -4,6 +4,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.StreamTableCommit;
@@ -56,6 +57,13 @@ public final class PkUpsertBenchmark {
             Table table = PkBenchmarkSupport.getTable(catalog, identifier);
             String commitUser =
                     PkBenchmarkSupport.getOption(config.javaOptions, "commit-user", "pk-bench-user");
+            Path tempDiskDir =
+                    Paths.get(
+                            PkBenchmarkSupport.getOption(
+                                    config.javaOptions,
+                                    "temp-disk-dir",
+                                    warehouseDir.resolve("_tmp").toString()));
+            Files.createDirectories(tempDiskDir);
             int compactBucket =
                     PkBenchmarkSupport.getIntOption(config.javaOptions, "compaction.bucket", config.bucket - 1);
             boolean fullCompaction =
@@ -82,7 +90,7 @@ public final class PkUpsertBenchmark {
                             compactionRegistry,
                             compactionCommitRegistry);
 
-            try {
+            try (IOManager ioManager = IOManager.create(tempDiskDir.toString())) {
                 long commitIdentifier = 0L;
                 long rowsCompleted = 0L;
                 long writeStart = samplingState.writeStartNanos;
@@ -93,6 +101,7 @@ public final class PkUpsertBenchmark {
                             batchFile,
                             commitIdentifier,
                             commitUser,
+                            ioManager,
                             writeRegistry,
                             writeCommitRegistry);
                     samplingState.batchIndex = batchIndex;
@@ -114,6 +123,7 @@ public final class PkUpsertBenchmark {
                         fullCompaction,
                         commitIdentifier,
                         commitUser,
+                        ioManager,
                         compactionRegistry,
                         compactionCommitRegistry);
                 double compactionSeconds = (System.nanoTime() - compactStart) / 1_000_000_000.0d;
@@ -155,12 +165,14 @@ public final class PkUpsertBenchmark {
             Path batchFile,
             long commitIdentifier,
             String commitUser,
+            IOManager ioManager,
             PaimonMetricRegistry writeRegistry,
             PaimonMetricRegistry commitRegistry)
             throws Exception {
         StreamWriteBuilder writeBuilder = table.newStreamWriteBuilder().withCommitUser(commitUser);
         try (StreamTableWrite write =
-                        (StreamTableWrite) writeBuilder.newWrite().withMetricRegistry(writeRegistry);
+                        (StreamTableWrite)
+                                writeBuilder.newWrite().withIOManager(ioManager).withMetricRegistry(writeRegistry);
                 StreamTableCommit commit =
                         (StreamTableCommit) writeBuilder.newCommit().withMetricRegistry(commitRegistry)) {
             List<PkBenchmarkSupport.WorkloadRow> rows = PkBenchmarkSupport.loadBatch(batchFile);
@@ -179,12 +191,14 @@ public final class PkUpsertBenchmark {
             boolean fullCompaction,
             long commitIdentifier,
             String commitUser,
+            IOManager ioManager,
             PaimonMetricRegistry writeRegistry,
             PaimonMetricRegistry commitRegistry)
             throws Exception {
         StreamWriteBuilder writeBuilder = table.newStreamWriteBuilder().withCommitUser(commitUser);
         try (StreamTableWrite write =
-                        (StreamTableWrite) writeBuilder.newWrite().withMetricRegistry(writeRegistry);
+                        (StreamTableWrite)
+                                writeBuilder.newWrite().withIOManager(ioManager).withMetricRegistry(writeRegistry);
                 StreamTableCommit commit =
                         (StreamTableCommit) writeBuilder.newCommit().withMetricRegistry(commitRegistry)) {
             write.compact(BinaryRow.EMPTY_ROW, bucket, fullCompaction);
@@ -228,36 +242,15 @@ public final class PkUpsertBenchmark {
                     @Override
                     public void run() {
                         try {
-                            String phase = state.phase;
-                            double writeSeconds =
-                                    state.writeComplete
-                                            ? state.completedWriteSeconds
-                                            : (System.nanoTime() - state.writeStartNanos) / 1_000_000_000.0d;
-                            double compactionSeconds =
-                                    state.compactionStarted
-                                            ? (System.nanoTime() - state.compactionStartNanos)
-                                                    / 1_000_000_000.0d
-                                            : 0.0d;
                             Map<String, Object> metrics = new LinkedHashMap<String, Object>();
-                            metrics.put(
-                                    "compaction".equals(phase) ? "compaction" : "write",
-                                    "compaction".equals(phase)
-                                            ? compactionRegistry.snapshot()
-                                            : writeRegistry.snapshot());
-                            metrics.put(
-                                    "compaction".equals(phase) ? "compaction_commit" : "write_commit",
-                                    "compaction".equals(phase)
-                                            ? compactionCommitRegistry.snapshot()
-                                            : writeCommitRegistry.snapshot());
+                            metrics.put("write", writeRegistry.snapshot());
+                            metrics.put("write_commit", writeCommitRegistry.snapshot());
+                            metrics.put("compaction", compactionRegistry.snapshot());
+                            metrics.put("compaction_commit", compactionCommitRegistry.snapshot());
                             metricPusher.push(
                                     runId,
                                     engine,
                                     config,
-                                    phase,
-                                    state.rowsCompleted,
-                                    state.batchIndex,
-                                    writeSeconds,
-                                    compactionSeconds,
                                     metrics);
                         } catch (Exception e) {
                             // Keep benchmark execution alive if PushGateway is temporarily unavailable.

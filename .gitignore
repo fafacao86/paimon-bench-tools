@@ -1,7 +1,11 @@
 /.idea/workspace.xml
+/.idea/
+/.codex/
+/.tools/
 /.venv/
 /build/
 /results/
+/benchmarks/results/
 *.pyc
 __pycache__/
 java-bench/target/

@@ -69,13 +69,13 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "max by (engine) (paimon_bench_rows_completed{run_id=~\"$run_id\"} / clamp_min(paimon_bench_write_seconds{run_id=~\"$run_id\"}, 0.001))",
+          "expr": "max by (engine) ((paimon_write_commit_lastdeltarecordsappended and on (engine, run_id) topk by (engine) (1, push_time_seconds{job=\"paimon_bench\"})) / clamp_min((paimon_write_commit_lastcommitduration and on (engine, run_id) topk by (engine) (1, push_time_seconds{job=\"paimon_bench\"})) / 1000, 0.001))",
           "legendFormat": "{{engine}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Current Records Throughput",
+      "title": "Current Commit Throughput",
       "type": "stat"
     },
     {
@@ -97,7 +97,7 @@
               }
             ]
           },
-          "unit": "percentunit"
+          "unit": "ms"
         },
         "overrides": []
       },
@@ -126,13 +126,13 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "max by (engine) (paimon_bench_rows_completed{run_id=~\"$run_id\"} / paimon_bench_rows_total{run_id=~\"$run_id\"})",
+          "expr": "max by (engine) (paimon_write_commit_lastdeltarecordsappended and on (engine, run_id) topk by (engine) (1, push_time_seconds{job=\"paimon_bench\"}))",
           "legendFormat": "{{engine}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Progress",
+      "title": "Last Delta Records",
       "type": "stat"
     },
     {
@@ -183,13 +183,13 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "max by (engine) (paimon_bench_rows_completed{run_id=~\"$run_id\"})",
+          "expr": "max by (engine) (paimon_write_commit_lastcommitduration and on (engine, run_id) topk by (engine) (1, push_time_seconds{job=\"paimon_bench\"}))",
           "legendFormat": "{{engine}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Rows Completed",
+      "title": "Last Commit Duration",
       "type": "stat"
     },
     {
@@ -227,13 +227,13 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "max by (engine) (paimon_bench_rows_completed{run_id=~\"$run_id\"} / clamp_min(paimon_bench_write_seconds{run_id=~\"$run_id\"}, 0.001))",
+          "expr": "(paimon_write_commit_lastdeltarecordsappended and on (engine, run_id) topk by (engine) (1, push_time_seconds{job=\"paimon_bench\"})) / clamp_min((paimon_write_commit_lastcommitduration and on (engine, run_id) topk by (engine) (1, push_time_seconds{job=\"paimon_bench\"})) / 1000, 0.001)",
           "legendFormat": "{{engine}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Records Throughput",
+      "title": "Commit Throughput",
       "type": "timeseries"
     },
     {
@@ -246,7 +246,7 @@
           "color": {
             "mode": "palette-classic"
           },
-          "unit": "s"
+          "unit": "short"
         },
         "overrides": []
       },
@@ -271,20 +271,20 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "max by (engine) (paimon_bench_write_seconds{run_id=~\"$run_id\"})",
+          "expr": "paimon_write_compactiontotalcount and on (engine, run_id) topk by (engine) (1, push_time_seconds{job=\"paimon_bench\"})",
           "legendFormat": "write {{engine}}",
           "range": true,
           "refId": "A"
         },
         {
           "editorMode": "code",
-          "expr": "max by (engine) (paimon_bench_compaction_seconds{run_id=~\"$run_id\"})",
+          "expr": "paimon_compaction_compactiontotalcount and on (engine, run_id) topk by (engine) (1, push_time_seconds{job=\"paimon_bench\"})",
           "legendFormat": "compaction {{engine}}",
           "range": true,
           "refId": "B"
         }
       ],
-      "title": "Elapsed Time",
+      "title": "Compaction Count",
       "type": "timeseries"
     },
     {
@@ -328,7 +328,7 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "max by (engine, workload_name, database, table) (paimon_bench_rows_total{run_id=~\"$run_id\"})",
+          "expr": "topk by (engine) (1, push_time_seconds{job=\"paimon_bench\"})",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -343,11 +343,10 @@
               "Time": true,
               "__name__": true,
               "instance": true,
-              "job": true,
-              "phase": true
+              "job": true
             },
             "renameByName": {
-              "Value": "rows_total"
+              "Value": "last_push_time"
             }
           }
         }
@@ -365,35 +364,7 @@
     "upsert"
   ],
   "templating": {
-    "list": [
-      {
-        "current": {
-          "selected": false,
-          "text": ".*",
-          "value": ".*"
-        },
-        "datasource": {
-          "type": "prometheus",
-          "uid": "prometheus"
-        },
-        "definition": "label_values(paimon_bench_rows_total, run_id)",
-        "hide": 0,
-        "includeAll": false,
-        "label": "Run ID",
-        "multi": false,
-        "name": "run_id",
-        "options": [],
-        "query": {
-          "query": "label_values(paimon_bench_rows_total, run_id)",
-          "refId": "Prometheus-run_id-Variable-Query"
-        },
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "sort": 3,
-        "type": "query"
-      }
-    ]
+    "list": []
   },
   "time": {
     "from": "now-15m",

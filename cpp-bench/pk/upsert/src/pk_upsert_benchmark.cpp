@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <netdb.h>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -39,14 +40,6 @@
 namespace fs = std::filesystem;
 
 namespace {
-
-struct Row {
-    int64_t pk;
-    int64_t seq;
-    int32_t v1;
-    double v2;
-    std::string payload;
-};
 
 struct WorkloadConfig {
     std::string workload_name = "pk_upsert_l0_compaction";
@@ -224,7 +217,7 @@ WorkloadConfig LoadWorkload(const fs::path& workload_dir) {
     return config;
 }
 
-std::vector<Row> LoadBatchRows(const fs::path& parquet_path) {
+std::shared_ptr<arrow::StructArray> LoadBatchArray(const fs::path& parquet_path) {
     auto input = arrow::io::ReadableFile::Open(parquet_path.string());
     if (!input.ok()) {
         throw std::runtime_error("Unable to open parquet batch: " + input.status().ToString());
@@ -254,61 +247,24 @@ std::vector<Row> LoadBatchRows(const fs::path& parquet_path) {
         throw std::runtime_error("Unexpected parquet schema in " + parquet_path.string());
     }
 
-    auto pk_array = std::static_pointer_cast<arrow::Int64Array>(combined->column(0)->chunk(0));
-    auto seq_array = std::static_pointer_cast<arrow::Int64Array>(combined->column(1)->chunk(0));
-    auto v1_array = std::static_pointer_cast<arrow::Int32Array>(combined->column(2)->chunk(0));
-    auto v2_array = std::static_pointer_cast<arrow::DoubleArray>(combined->column(3)->chunk(0));
-    auto payload_array =
-        std::static_pointer_cast<arrow::StringArray>(combined->column(4)->chunk(0));
-
-    std::vector<Row> rows;
-    rows.reserve(static_cast<size_t>(combined->num_rows()));
-    for (int64_t index = 0; index < combined->num_rows(); ++index) {
-        Row row;
-        row.pk = pk_array->Value(index);
-        row.seq = seq_array->Value(index);
-        row.v1 = v1_array->Value(index);
-        row.v2 = v2_array->Value(index);
-        row.payload = payload_array->GetString(index);
-        rows.push_back(row);
+    std::vector<std::shared_ptr<arrow::Array>> fields;
+    fields.reserve(static_cast<size_t>(combined->num_columns()));
+    for (int column_index = 0; column_index < combined->num_columns(); ++column_index) {
+        if (combined->column(column_index)->num_chunks() != 1) {
+            throw std::runtime_error("Combined parquet table still has multiple chunks");
+        }
+        fields.push_back(combined->column(column_index)->chunk(0));
     }
 
-    return rows;
+    auto struct_result = arrow::StructArray::Make(fields, combined->schema()->fields());
+    if (!struct_result.ok()) {
+        throw std::runtime_error("Unable to build Arrow struct array: " +
+                                 struct_result.status().ToString());
+    }
+    return struct_result.ValueOrDie();
 }
 
-std::unique_ptr<paimon::RecordBatch> BuildRecordBatch(const std::vector<Row>& rows) {
-    auto pk_field = arrow::field("pk", arrow::int64());
-    auto seq_field = arrow::field("seq", arrow::int64());
-    auto v1_field = arrow::field("v1", arrow::int32());
-    auto v2_field = arrow::field("v2", arrow::float64());
-    auto payload_field = arrow::field("payload", arrow::utf8());
-    auto struct_type = arrow::struct_({pk_field, seq_field, v1_field, v2_field, payload_field});
-
-    arrow::StructBuilder builder(
-        struct_type, arrow::default_memory_pool(),
-        {std::make_shared<arrow::Int64Builder>(), std::make_shared<arrow::Int64Builder>(),
-         std::make_shared<arrow::Int32Builder>(), std::make_shared<arrow::DoubleBuilder>(),
-         std::make_shared<arrow::StringBuilder>()});
-
-    auto* pk_builder = static_cast<arrow::Int64Builder*>(builder.field_builder(0));
-    auto* seq_builder = static_cast<arrow::Int64Builder*>(builder.field_builder(1));
-    auto* v1_builder = static_cast<arrow::Int32Builder*>(builder.field_builder(2));
-    auto* v2_builder = static_cast<arrow::DoubleBuilder*>(builder.field_builder(3));
-    auto* payload_builder = static_cast<arrow::StringBuilder*>(builder.field_builder(4));
-
-    for (const Row& row : rows) {
-        if (!builder.Append().ok() || !pk_builder->Append(row.pk).ok() ||
-            !seq_builder->Append(row.seq).ok() || !v1_builder->Append(row.v1).ok() ||
-            !v2_builder->Append(row.v2).ok() || !payload_builder->Append(row.payload).ok()) {
-            throw std::runtime_error("Unable to build Arrow array for batch");
-        }
-    }
-
-    std::shared_ptr<arrow::Array> array;
-    if (!builder.Finish(&array).ok()) {
-        throw std::runtime_error("Unable to finish Arrow struct array");
-    }
-
+std::unique_ptr<paimon::RecordBatch> BuildRecordBatch(const std::shared_ptr<arrow::StructArray>& array) {
     auto c_array = std::make_unique<ArrowArray>();
     if (!arrow::ExportArray(*array, c_array.get()).ok()) {
         throw std::runtime_error("Unable to export Arrow array");
@@ -333,6 +289,19 @@ void MergeMetrics(const std::shared_ptr<paimon::Metrics>& aggregate,
     if (aggregate && metrics) {
         aggregate->Merge(metrics);
     }
+}
+
+void OverwriteMetrics(const std::shared_ptr<paimon::Metrics>& aggregate,
+                      const std::shared_ptr<paimon::Metrics>& metrics) {
+    if (!aggregate || !metrics) {
+        return;
+    }
+    auto aggregate_impl = std::dynamic_pointer_cast<paimon::MetricsImpl>(aggregate);
+    if (aggregate_impl) {
+        aggregate_impl->Overwrite(metrics);
+        return;
+    }
+    aggregate->Merge(metrics);
 }
 
 std::string PercentEncode(const std::string& value) {
@@ -371,6 +340,44 @@ void AppendGauge(std::ostringstream& payload, const std::string& name, const std
     payload << name << '{' << labels << "} " << value << '\n';
 }
 
+std::string NormalizeMetricName(std::string metric_name) {
+    metric_name = std::regex_replace(metric_name, std::regex("\\{[^}]*\\}"), "");
+    while (metric_name.find(".commit.") != std::string::npos) {
+        metric_name.replace(metric_name.find(".commit."), 8, ".");
+    }
+    while (metric_name.find(".compaction.") != std::string::npos) {
+        metric_name.replace(metric_name.find(".compaction."), 12, ".");
+    }
+    std::string normalized;
+    normalized.reserve(metric_name.size());
+    bool previous_was_underscore = false;
+    for (unsigned char ch : metric_name) {
+        const bool is_alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                              (ch >= '0' && ch <= '9');
+        if (is_alnum) {
+            normalized.push_back(static_cast<char>(std::tolower(ch)));
+            previous_was_underscore = false;
+        } else if (!previous_was_underscore) {
+            normalized.push_back('_');
+            previous_was_underscore = true;
+        }
+    }
+    while (!normalized.empty() && normalized.front() == '_') {
+        normalized.erase(normalized.begin());
+    }
+    while (!normalized.empty() && normalized.back() == '_') {
+        normalized.pop_back();
+    }
+    return normalized;
+}
+
+std::string RunLabels(const std::string& run_id, const WorkloadConfig& config,
+                      const std::string& engine) {
+    return "run_id=\"" + EscapeJson(run_id) + "\",engine=\"" + EscapeJson(engine) +
+           "\",workload_name=\"" + EscapeJson(config.workload_name) + "\",database=\"" +
+           EscapeJson(config.database) + "\",table=\"" + EscapeJson(config.table) + "\"";
+}
+
 void AppendFlatMetrics(std::ostringstream& payload, const std::string& labels,
                        const std::string& prefix,
                        const std::shared_ptr<paimon::Metrics>& metrics) {
@@ -378,46 +385,30 @@ void AppendFlatMetrics(std::ostringstream& payload, const std::string& labels,
         return;
     }
     for (const auto& entry : metrics->GetAllCounters()) {
-        AppendGauge(payload, "paimon_bench_metric_value",
-                    labels + ",metric_key=\"" + EscapeJson(prefix + entry.first) + "\"",
+        AppendGauge(payload, "paimon_" + NormalizeMetricName(prefix + entry.first), labels,
                     static_cast<double>(entry.second));
     }
     for (const auto& entry : metrics->GetAllGauges()) {
-        AppendGauge(payload, "paimon_bench_metric_value",
-                    labels + ",metric_key=\"" + EscapeJson(prefix + entry.first) + "\"", entry.second);
+        AppendGauge(payload, "paimon_" + NormalizeMetricName(prefix + entry.first), labels, entry.second);
     }
     for (const auto& entry : metrics->GetAllHistogramStats()) {
-        AppendGauge(payload, "paimon_bench_metric_value",
-                    labels + ",metric_key=\"" + EscapeJson(prefix + entry.first + ".count") + "\"",
+        AppendGauge(payload, "paimon_" + NormalizeMetricName(prefix + entry.first + ".count"), labels,
                     static_cast<double>(entry.second.count));
-        AppendGauge(payload, "paimon_bench_metric_value",
-                    labels + ",metric_key=\"" + EscapeJson(prefix + entry.first + ".p95") + "\"",
+        AppendGauge(payload, "paimon_" + NormalizeMetricName(prefix + entry.first + ".p95"), labels,
                     entry.second.p95);
-        AppendGauge(payload, "paimon_bench_metric_value",
-                    labels + ",metric_key=\"" + EscapeJson(prefix + entry.first + ".p99") + "\"",
+        AppendGauge(payload, "paimon_" + NormalizeMetricName(prefix + entry.first + ".p99"), labels,
                     entry.second.p99);
     }
 }
 
 void PushMetricsToGateway(const PushGatewayTarget& target, const std::string& run_id,
                           const WorkloadConfig& config, const std::string& engine,
-                          const std::string& phase, int64_t rows_completed, int64_t batch_index,
-                          double write_seconds, double compaction_seconds,
                           const std::shared_ptr<paimon::Metrics>& phase_metrics,
                           const std::shared_ptr<paimon::Metrics>& commit_metrics,
                           const std::string& phase_prefix,
                           const std::string& commit_prefix) {
-    const std::string labels = "run_id=\"" + EscapeJson(run_id) + "\",engine=\"" + EscapeJson(engine) +
-                               "\",workload_name=\"" + EscapeJson(config.workload_name) +
-                               "\",database=\"" + EscapeJson(config.database) + "\",table=\"" +
-                               EscapeJson(config.table) + "\",phase=\"" + EscapeJson(phase) + "\"";
+    const std::string labels = RunLabels(run_id, config, engine);
     std::ostringstream payload;
-    AppendGauge(payload, "paimon_bench_rows_completed", labels, static_cast<double>(rows_completed));
-    AppendGauge(payload, "paimon_bench_rows_total", labels, static_cast<double>(config.total_rows));
-    AppendGauge(payload, "paimon_bench_batch_index", labels, static_cast<double>(batch_index));
-    AppendGauge(payload, "paimon_bench_batch_count", labels, static_cast<double>(config.batches.size()));
-    AppendGauge(payload, "paimon_bench_write_seconds", labels, write_seconds);
-    AppendGauge(payload, "paimon_bench_compaction_seconds", labels, compaction_seconds);
     AppendFlatMetrics(payload, labels, phase_prefix, phase_metrics);
     AppendFlatMetrics(payload, labels, commit_prefix, commit_metrics);
 
@@ -489,38 +480,63 @@ std::unique_ptr<std::thread> StartPeriodicSampler(
                     break;
                 }
 
-                std::string phase;
-                int64_t batch_index = -1;
-                int64_t rows_completed = 0;
-                double write_seconds = 0.0;
-                double compaction_seconds = 0.0;
-                {
-                    std::lock_guard<std::mutex> guard(state->mutex);
-                    phase = state->phase;
-                    batch_index = state->batch_index;
-                    rows_completed = state->rows_completed;
-                    write_seconds =
-                        state->write_complete
-                            ? state->completed_write_seconds
-                            : std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                                            state->write_start)
-                                  .count();
-                    compaction_seconds =
-                        state->compaction_started
-                            ? std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                                            state->compaction_start)
-                                  .count()
-                            : 0.0;
-                }
-
                 try {
-                    PushMetricsToGateway(
-                        target, run_id, config, engine, phase, rows_completed, batch_index,
-                        write_seconds, compaction_seconds,
-                        phase == "compaction" ? compaction_metrics : write_metrics,
-                        phase == "compaction" ? compaction_commit_metrics : write_commit_metrics,
-                        phase == "compaction" ? "compaction." : "write.",
-                        phase == "compaction" ? "compaction_commit." : "write_commit.");
+                    const std::string labels = RunLabels(run_id, config, engine);
+                    std::ostringstream payload;
+                    AppendFlatMetrics(payload, labels, "write.", write_metrics);
+                    AppendFlatMetrics(payload, labels, "write_commit.", write_commit_metrics);
+                    AppendFlatMetrics(payload, labels, "compaction.", compaction_metrics);
+                    AppendFlatMetrics(payload, labels, "compaction_commit.", compaction_commit_metrics);
+
+                    addrinfo hints {};
+                    hints.ai_family = AF_UNSPEC;
+                    hints.ai_socktype = SOCK_STREAM;
+                    addrinfo* result = nullptr;
+                    if (getaddrinfo(target.host.c_str(), std::to_string(target.port).c_str(), &hints,
+                                    &result) != 0) {
+                        throw std::runtime_error("getaddrinfo failed");
+                    }
+                    int socket_fd = -1;
+                    for (addrinfo* current = result; current != nullptr; current = current->ai_next) {
+                        socket_fd =
+                            socket(current->ai_family, current->ai_socktype, current->ai_protocol);
+                        if (socket_fd == -1) {
+                            continue;
+                        }
+                        if (connect(socket_fd, current->ai_addr, current->ai_addrlen) == 0) {
+                            break;
+                        }
+                        close(socket_fd);
+                        socket_fd = -1;
+                    }
+                    freeaddrinfo(result);
+                    if (socket_fd == -1) {
+                        throw std::runtime_error("Unable to connect to PushGateway");
+                    }
+
+                    const std::string body = payload.str();
+                    const std::string path = "/metrics/job/paimon_bench/engine/" +
+                                             PercentEncode(engine) + "/run_id/" +
+                                             PercentEncode(run_id);
+                    std::ostringstream request;
+                    request << "PUT " << path << " HTTP/1.1\r\n";
+                    request << "Host: " << target.host << ":" << target.port << "\r\n";
+                    request << "Content-Type: text/plain; version=0.0.4\r\n";
+                    request << "Content-Length: " << body.size() << "\r\n";
+                    request << "Connection: close\r\n\r\n";
+                    request << body;
+                    const std::string request_text = request.str();
+                    send(socket_fd, request_text.data(), request_text.size(), 0);
+                    char response[128];
+                    const ssize_t received = recv(socket_fd, response, sizeof(response) - 1, 0);
+                    close(socket_fd);
+                    if (received <= 0) {
+                        throw std::runtime_error("No response from PushGateway");
+                    }
+                    response[received] = '\0';
+                    if (std::string(response).find(" 2") == std::string::npos) {
+                        throw std::runtime_error("PushGateway rejected metrics");
+                    }
                 } catch (...) {
                 }
             }
@@ -552,9 +568,9 @@ WriteResult WriteBatch(
     auto write = Unwrap(paimon::FileStoreWrite::Create(std::move(write_context)),
                         "Unable to create file store write");
 
-    std::vector<Row> rows = LoadBatchRows(batch_path);
-    const int64_t row_count = static_cast<int64_t>(rows.size());
-    auto record_batch = BuildRecordBatch(rows);
+    std::shared_ptr<arrow::StructArray> batch_array = LoadBatchArray(batch_path);
+    const int64_t row_count = batch_array->length();
+    auto record_batch = BuildRecordBatch(batch_array);
     CheckStatus(write->Write(std::move(record_batch)), "Unable to write batch");
     auto messages = Unwrap(write->PrepareCommit(false, commit_identifier),
                            "Unable to prepare batch commit");
@@ -695,7 +711,7 @@ int main(int argc, char** argv) {
                 CommitResult commit_result =
                     CommitMessages(table_path, config.table_options, write_result.messages, commit_user,
                                    enable_pk_commit, enable_object_store_commit);
-                MergeMetrics(write_commit_metrics, commit_result.metrics);
+                OverwriteMetrics(write_commit_metrics, commit_result.metrics);
                 rows_completed += write_result.rows;
                 {
                     std::lock_guard<std::mutex> guard(sampling_state.mutex);
@@ -730,7 +746,7 @@ int main(int argc, char** argv) {
             CommitResult compaction_commit_result =
                 CommitMessages(table_path, config.table_options, compact_result.messages, commit_user,
                                enable_pk_commit, enable_object_store_commit);
-            MergeMetrics(compaction_commit_metrics, compaction_commit_result.metrics);
+            OverwriteMetrics(compaction_commit_metrics, compaction_commit_result.metrics);
             const auto compact_end = std::chrono::steady_clock::now();
 
             const double write_seconds =

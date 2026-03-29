@@ -19,28 +19,10 @@ final class PushGatewayMetricPusher {
             String runId,
             String engine,
             PkBenchmarkSupport.WorkloadConfig config,
-            String phase,
-            long rowsCompleted,
-            int batchIndex,
-            double writeSeconds,
-            double compactionSeconds,
             Map<String, Object> paimonMetrics)
             throws Exception {
-        String labels =
-                labels(
-                        runId,
-                        engine,
-                        config.workloadName,
-                        config.database,
-                        config.table,
-                        phase);
+        String labels = runLabels(runId, engine, config.workloadName, config.database, config.table);
         StringBuilder payload = new StringBuilder();
-        appendGauge(payload, "paimon_bench_rows_completed", labels, rowsCompleted);
-        appendGauge(payload, "paimon_bench_rows_total", labels, config.totalRows);
-        appendGauge(payload, "paimon_bench_batch_index", labels, batchIndex);
-        appendGauge(payload, "paimon_bench_batch_count", labels, config.batchFiles.size());
-        appendGauge(payload, "paimon_bench_write_seconds", labels, writeSeconds);
-        appendGauge(payload, "paimon_bench_compaction_seconds", labels, compactionSeconds);
 
         for (Map.Entry<String, Object> entry : new TreeMap<String, Object>(paimonMetrics).entrySet()) {
             flatten(payload, labels, entry.getKey(), entry.getValue());
@@ -82,13 +64,8 @@ final class PushGatewayMetricPusher {
             return;
         }
         if (value instanceof Number) {
-            String metricName = "paimon_bench_" + sanitizeMetricName(prefix);
+            String metricName = "paimon_" + normalizeMetricName(prefix);
             appendGauge(payload, metricName, labels, value);
-            appendGauge(
-                    payload,
-                    "paimon_bench_metric_value",
-                    labels + ",metric_key=\"" + escape(prefix) + "\"",
-                    value);
         }
     }
 
@@ -96,8 +73,8 @@ final class PushGatewayMetricPusher {
         payload.append(metricName).append('{').append(labels).append("} ").append(String.valueOf(value)).append('\n');
     }
 
-    private static String labels(
-            String runId, String engine, String workloadName, String database, String table, String phase) {
+    private static String runLabels(
+            String runId, String engine, String workloadName, String database, String table) {
         return "run_id=\""
                 + escape(runId)
                 + "\",engine=\""
@@ -108,13 +85,16 @@ final class PushGatewayMetricPusher {
                 + escape(database)
                 + "\",table=\""
                 + escape(table)
-                + "\",phase=\""
-                + escape(phase)
                 + "\"";
     }
 
-    private static String sanitizeMetricName(String metricName) {
-        return metricName.replaceAll("[^A-Za-z0-9_]", "_").replaceAll("_+", "_").toLowerCase();
+    private static String normalizeMetricName(String metricName) {
+        String normalized = metricName.replaceAll("\\{[^}]*\\}", "");
+        normalized = normalized.replaceAll("\\.commit\\.", ".");
+        normalized = normalized.replaceAll("\\.compaction\\.", ".");
+        normalized = normalized.replaceAll("[^A-Za-z0-9_]", "_").replaceAll("_+", "_").toLowerCase();
+        normalized = normalized.replaceAll("^_+", "").replaceAll("_+$", "");
+        return normalized;
     }
 
     private static String encode(String value) throws Exception {
